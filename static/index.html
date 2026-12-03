@@ -376,7 +376,8 @@ input,select,textarea,button{font-family:inherit}
             <div><label class="fl">Outstanding policy loan ($)</label><input class="fi" id="r-outloan" placeholder="e.g. 12000 or leave blank if none" oninput="updateFlags()"/></div>
             <div><label class="fl">Loan rate (% or "not listed")</label><input class="fi" id="r-loan" placeholder="e.g. 5 or not listed" oninput="updateFlags()"/></div>
             <div><label class="fl">S&P 500 cap rate (IUL only, % or "n/a")</label><input class="fi" id="r-cap" placeholder="e.g. 9.5 or n/a" oninput="updateFlags()"/></div>
-            <div><label class="fl">Lapse age / years remaining</label><input class="fi" id="r-lapse" placeholder="e.g. age 78 or not shown" oninput="updateFlags()"/></div>
+            <div><label class="fl">Lapse age / years remaining (current rates)</label><input class="fi" id="r-lapse" placeholder="e.g. age 78 or not shown" oninput="updateFlags()"/></div>
+            <div><label class="fl">Cost of insurance + fees last year ($, UL/IUL/VUL only)</label><input class="fi" id="r-coi" placeholder="e.g. 3500 (leave blank if WL or not shown)" oninput="updateFlags()"/></div>
             <div class="fg-full"><label class="fl">Chronic illness / LTC rider present?</label>
               <select class="fi" id="r-ci" onchange="updateFlags()">
                 <option value="no">No — not on policy</option><option value="yes">Yes — rider present</option>
@@ -988,7 +989,9 @@ loanRate: (string or number) The policy loan interest rate. Look for: Loan Rate,
 
 capRate: (number or string) For IUL policies only: the S&P 500 cap rate or index cap. Return as a number (e.g. 9.5). For all other policy types return "n/a".
 
-lapseInfo: (string) Any lapse projection — look for: Lapse Age, Policy Lapses At Age, Lapse Year, Projected Lapse. For VUL in-force illustrations: look in the ledger tables for where values show "Lapsed" — extract the age at which this occurs. If not shown return "not shown".
+lapseInfo: (string) Any lapse projection — look for: Lapse Age, Policy Lapses At Age, Lapse Year, Projected Lapse. CRITICAL: If the document shows BOTH a Guaranteed and a Current Assumption (non-guaranteed) scenario, ALWAYS extract the lapse age from the Current Assumption / Non-Guaranteed scenario — NEVER from the Guaranteed scenario. For VUL in-force illustrations: look in the ledger tables for where values show "Lapsed" under the Current/Non-Guaranteed column — extract the age at which this occurs. If not shown return "not shown".
+
+coiAndFees: (number) For UL, IUL, VUL, and Universal Life policies ONLY (never for Whole Life). The total cost of insurance and policy charges deducted in the most recent policy year. Look for: Cost of Insurance, COI, Monthly Deductions, Policy Charges, Administrative Charges, Mortality Charges, Total Deductions, Monthly Cost of Insurance (multiply by 12). Add together all insurance charges and fees deducted from the account value. Return digits only, or 0 if the policy is Whole Life or if charges are not shown.
 
 hasCI: (string) Return "yes" if the document lists any of: Chronic Illness Rider, Accelerated Death Benefit (ABR), LTC Rider, Long-Term Care Rider, Terminal Illness Rider, Critical Illness Rider, Care Coverage Accelerated Benefits Rider (CCABR), LifeAssure Accelerated Benefits Rider, or any rider that accelerates the death benefit for chronic illness or long-term care. Otherwise return "no".
 
@@ -1113,6 +1116,7 @@ function populateExtractedFields(d) {
   set('r-loan', d.loanRate);
   set('r-cap', d.capRate);
   set('r-lapse', d.lapseInfo);
+  if (d.coiAndFees) set('r-coi', d.coiAndFees);
   if (d.hasCI) document.getElementById('r-ci').value = d.hasCI;
   if (d.dbOption) { const sel = document.getElementById('r-dboption'); if (sel && ['level','increasing','unknown'].includes(d.dbOption)) sel.value = d.dbOption; }
   extractedIsMEC = d.isMEC === true ? true : null;
@@ -1365,6 +1369,12 @@ function updateFlags() {
   const isUnderfunded = pr > 0 && db > 0 && (db / pr) > 20;
   if (isUnderfunded && projDB0 <= db)
     flags.push({ b: 1, t: 'Policy is under-funded: DB is high vs. low premiums — this creates high/increasing cost of insurance.', s: 'High DB-to-premium ratio indicates minimal funding' });
+  const coi = parseFloat(document.getElementById('r-coi')?.value) || 0;
+  if (coi > 0 && type !== 'Whole Life' && csv > 0) {
+    const coiPct = (coi / csv) * 100;
+    if (coiPct > 3)
+      flags.push({ b: 1, t: `High cost of insurance last year — ${coiPct.toFixed(1)}%, which may increase over time.`, s: `COI + fees: ${fmt$(coi)} / CSV: ${fmt$(csv)}` });
+  }
   if (priorYear > 0 && cvForRor < priorYear)
     flags.push({ b: 1, t: 'Cash value lost money over the last year, and future losses may become greater as the cost of insurance may increase.', s: `Prior year: ${fmt$(priorYear)} → current: ${fmt$(cvForRor)}` });
   if (ror !== null)
@@ -1424,6 +1434,7 @@ function buildAdvDis() {
     if (dl.includes('cap rate')) adv.push(m.caps);
     if (dl.includes('market risk')) adv.push(m.mkt);
     if (dl.includes('increasing death benefit')) adv.push('Level death benefit — causes the cost of insurance to decrease over time as the cash value grows.');
+    if (dl.includes('cost of insurance last year')) adv.push('Low/decreasing cost of insurance — averages 1–1.5% of cash value over time, compared to typical 10–35%+ in older policies.');
   });
   if (p3adv > pr && pr > 0 && age > 0) {
     const newTotal5 = Math.round(p3adv * 5);
@@ -1489,6 +1500,20 @@ function editAiAdv(i) {
   removedAiAdv.add(old); manualAdv.push(val.trim()); buildAdvDis();
 }
 
+function editOnePagerDB() {
+  const dbEl = document.getElementById('r-db');
+  const current = parseFloat(dbEl?.value) || 0;
+  const val = prompt('Edit death benefit:', current || '');
+  if (!val || !val.trim()) return;
+  const n = parseFloat(val.replace(/[^0-9.]/g, ''));
+  if (isNaN(n) || n <= 0) { showToast('Invalid value — enter a number'); return; }
+  if (dbEl) dbEl.value = n;
+  updateFlags();
+  syncOpt3();
+  buildAdvDis();
+  buildOnePager();
+}
+
 // ─── ONE-PAGER ───
 function buildOnePager() {
   const client = document.getElementById('f-client').value || '(Client Name)';
@@ -1535,7 +1560,7 @@ function buildOnePager() {
       <div class="op-col">
         <div class="op-col-head">CURRENT POLICY</div>
         <div class="op-field"><div class="op-field-label">Accumulation / Surrender Value:</div><div class="op-field-value">${csvDisplay}</div></div>
-        <div class="op-field"><div class="op-field-label">Death Benefit:</div><div class="op-field-value">${fmt$(db)}</div></div>
+        <div class="op-field"><div class="op-field-label">Death Benefit:</div><div class="op-field-value" style="display:flex;align-items:center;gap:6px">${fmt$(db)}<span onclick="editOnePagerDB()" title="Edit death benefit" style="cursor:pointer;color:#aaa;font-size:11px;border:1px solid #ddd;border-radius:3px;padding:0 5px;line-height:1.6;font-family:sans-serif">✎</span></div></div>
         <div class="op-field"><div class="op-field-label">Annualized Premiums:</div><div class="op-field-value">${pr ? fmt$(pr) : '$0'}</div></div>
         <div class="op-section-label">Disadvantages:</div>
         <ol class="op-list">${[...curDis, ...manualDis].map(d => `<li>${d}</li>`).join('')}</ol>
